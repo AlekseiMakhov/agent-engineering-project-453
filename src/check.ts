@@ -72,7 +72,7 @@ const operations = new Map<unknown, Operation>([
           root,
           event,
           outputBytes,
-          repair: { application, baseTests },
+          repair: { application, baseTests, baseSha },
         });
         const results = [];
         for (const call of input.calls) results.push(await toolbox.call(call.name, call.arguments));

@@ -4,12 +4,15 @@ import { z } from "zod";
 import { CodeError } from "./domain.ts";
 import { applicationEnvironment, runCommand, type CommandResult } from "./process.ts";
 import type { Workspace } from "./repository.ts";
+import { assertRoute, verifyApplication, type Verification } from "./verify.ts";
 
 export type Checks = { passed: boolean; output: string };
 export type Regression = {
   failedOnBase: boolean;
   failedTests: number;
   runtimeErrors: number;
+  /** Те же тесты на кандидате: все выполнились и прошли. */
+  passedOnCandidate?: boolean;
   testFiles: string[];
   output: string;
 };
@@ -37,15 +40,21 @@ const vitestReport = z.object({
   ),
 });
 
-/** Разбирает отчёт Vitest: упал ли сам тест, а не его загрузка. */
-export function readRegression(report: unknown, exitCode: number | null) {
+/** Разбирает отчёт Vitest и отличает падение теста от сбоя его загрузки. */
+export function readTestReport(report: unknown, exitCode: number | null) {
   const parsed = vitestReport.safeParse(report);
-  if (!parsed.success)
-    return { failedOnBase: false, failedTests: 0, runtimeErrors: 1, messages: [] };
+  if (!parsed.success) {
+    return {
+      failedOnBase: false,
+      allPassed: false,
+      failedTests: 0,
+      runtimeErrors: 1,
+      messages: [],
+    };
+  }
   const { testResults, numRuntimeErrorTestSuites = 0 } = parsed.data;
-  const failed = testResults
-    .flatMap((suite) => suite.assertionResults)
-    .filter((item) => item.status === "failed");
+  const tests = testResults.flatMap((suite) => suite.assertionResults);
+  const failed = tests.filter((item) => item.status === "failed");
   const broken = testResults.filter(
     (suite) =>
       suite.status === "failed" && !suite.assertionResults.some((item) => item.status === "failed"),
@@ -60,6 +69,12 @@ export function readRegression(report: unknown, exitCode: number | null) {
   const runtimeErrors = Math.max(numRuntimeErrorTestSuites, broken.length) + importFailures.length;
   return {
     failedOnBase: exitCode !== null && exitCode !== 0 && failed.length > 0 && runtimeErrors === 0,
+    // Пропущенный тест ничего не проверяет, поэтому пройденным не считается.
+    allPassed:
+      exitCode === 0 &&
+      runtimeErrors === 0 &&
+      tests.length > 0 &&
+      tests.every((item) => item.status === "passed"),
     failedTests: failed.length,
     runtimeErrors,
     messages,
@@ -124,20 +139,38 @@ export class Application {
     return { passed: true, output };
   }
 
-  /** Запускает новые тесты на исходных src и public. Кандидат затем восстанавливается. */
-  async checkRegression(testFiles: string[], signal?: AbortSignal): Promise<Regression> {
+  async #runTests(testFiles: string[], signal?: AbortSignal) {
     await this.install(signal);
     const reportPath = join(this.#workspace.home, "vitest-report.json");
     await rm(reportPath, { force: true });
     const args = ["exec", "vitest", "run", ...testFiles, "--reporter=json"];
-    const result = await this.#workspace.withBaseSources(() =>
-      this.#run("pnpm", [...args, `--outputFile=${reportPath}`], signal),
-    );
+    const result = await this.#run("pnpm", [...args, `--outputFile=${reportPath}`], signal);
     const report: unknown = await readFile(reportPath, "utf8")
       .then((text) => JSON.parse(text))
       .catch(() => undefined);
-    const { messages, ...outcome } = readRegression(report, result.stopped ? null : result.code);
+    const { messages, ...outcome } = readTestReport(report, result.stopped ? null : result.code);
     const output = this.#relative([...messages, result.output].join("\n")).slice(0, MAX_OUTPUT);
-    return { ...outcome, testFiles, output };
+    return { ...outcome, output };
+  }
+
+  /** Новые тесты на исходных src и public. Кандидат затем восстанавливается. */
+  async checkRegression(testFiles: string[], signal?: AbortSignal): Promise<Regression> {
+    const { failedOnBase, failedTests, runtimeErrors, output } =
+      await this.#workspace.withBaseSources(() => this.#runTests(testFiles, signal));
+    return { failedOnBase, failedTests, runtimeErrors, testFiles, output };
+  }
+
+  /** Те же тесты на кандидате. */
+  async checkCandidate(testFiles: string[], signal?: AbortSignal): Promise<Checks> {
+    const { allPassed, output } = await this.#runTests(testFiles, signal);
+    return { passed: allPassed, output };
+  }
+
+  /** Независимый сценарий пользователя на текущем коде копии. */
+  async verify(route: string, release: string, signal?: AbortSignal): Promise<Verification> {
+    assertRoute(route);
+    await this.install(signal);
+    const result = await verifyApplication(this.#workspace, { route, release, signal });
+    return { ...result, failures: result.failures.map((text) => this.#relative(text)) };
   }
 }

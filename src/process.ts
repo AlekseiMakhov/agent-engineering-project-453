@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { dirname, delimiter } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -53,48 +52,88 @@ export function applicationEnvironment(home: string): NodeJS.ProcessEnv {
   };
 }
 
-/** Запускает команду отдельной группой процессов и не оставляет её потомков. */
-export async function runCommand(
+export type RunningProcess = {
+  /** Код завершения, null для сигнала и для команды, которая не запустилась. */
+  exited: Promise<number | null>;
+  running(): boolean;
+  output(): string;
+  /** Завершает процесс вместе с потомками. Безопасно вызывать после его выхода. */
+  stop(): Promise<void>;
+};
+
+/** Запускает процесс в отдельной группе, чтобы завершать его вместе с потомками. */
+export function startProcess(
   command: string,
   args: string[],
-  { cwd, env, timeoutMs = 120_000, signal }: CommandOptions,
-): Promise<CommandResult> {
-  const limit = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
-  if (limit.aborted) return { code: null, output: "", stopped: true };
-
+  { cwd, env, signal }: Omit<CommandOptions, "timeoutMs">,
+): RunningProcess {
   const child = spawn(command, args, {
     cwd,
     env,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const { pid } = child;
   let output = "";
+  let running = true;
+  let killTimer: NodeJS.Timeout | undefined;
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding("utf8").on("data", (chunk: string) => {
       output = (output + chunk).slice(-OUTPUT_LIMIT);
     });
   }
-  const closed = once(child, "close").catch(() => undefined);
-  const { pid } = child;
-  if (pid === undefined) {
-    const [error] = (await once(child, "error")) as [Error];
-    return { code: null, output: error.message, stopped: false };
-  }
-
-  groups.add(pid);
-  let killTimer: NodeJS.Timeout | undefined;
-  const stop = () => {
+  const terminate = () => {
+    if (pid === undefined || !running || killTimer) return;
     killGroup(pid, "SIGTERM");
     killTimer = setTimeout(() => killGroup(pid, "SIGKILL"), TERMINATION_MS);
   };
-  limit.addEventListener("abort", stop, { once: true });
-  const [code] = (await once(child, "exit")) as [number | null];
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const exited = new Promise<number | null>((resolve) => {
+    const finish = (code: number | null) => {
+      running = false;
+      signal?.removeEventListener("abort", terminate);
+      clearTimeout(killTimer);
+      if (pid !== undefined) {
+        // Лидер группы вышел, оставшиеся потомки больше никому не нужны.
+        killGroup(pid, "SIGKILL");
+        groups.delete(pid);
+      }
+      resolve(code);
+    };
+    child.once("exit", finish);
+    child.once("error", (error) => {
+      output += error.message;
+      if (pid === undefined) finish(null);
+    });
+  });
+  if (pid !== undefined) groups.add(pid);
+  if (signal?.aborted) terminate();
+  else signal?.addEventListener("abort", terminate, { once: true });
+
+  return {
+    exited,
+    running: () => running,
+    output: () => output,
+    async stop() {
+      terminate();
+      await exited;
+      // Поток вывода закрывается после завершения потомков, остаток ждём недолго.
+      if (pid !== undefined) await Promise.race([closed, sleep(1_000)]);
+    },
+  };
+}
+
+/** Выполняет команду до конца или до предела времени и не оставляет её потомков. */
+export async function runCommand(
+  command: string,
+  args: string[],
+  { timeoutMs = 120_000, signal, ...options }: CommandOptions,
+): Promise<CommandResult> {
+  const limit = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+  if (limit.aborted) return { code: null, output: "", stopped: true };
+  const child = startProcess(command, args, { ...options, signal: limit });
+  const code = await child.exited;
   const stopped = limit.aborted;
-  limit.removeEventListener("abort", stop);
-  clearTimeout(killTimer);
-  killGroup(pid, "SIGKILL");
-  groups.delete(pid);
-  // Поток вывода закрывается после завершения потомков, остаток ждём недолго.
-  await Promise.race([closed, sleep(1_000)]);
-  return { code, output, stopped };
+  await child.stop();
+  return { code, output: child.output(), stopped };
 }

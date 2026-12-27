@@ -8,20 +8,16 @@ import {
   type SdkEvent,
 } from "./domain.ts";
 import { assertTarget, githubSchema, publishIssue, type Issue } from "./github.ts";
-import { Application, type Checks, type Regression } from "./application.ts";
+import { Application, type Checks } from "./application.ts";
 import { investigate } from "./investigate.ts";
 import { createModel, modelSchema } from "./model.ts";
-import { confirmRegression, repair } from "./repair.ts";
-import {
-  createWorkspace,
-  repositoryName,
-  repositorySchema,
-  type ChangedFiles,
-} from "./repository.ts";
+import { repair, validateCandidate, type Candidate } from "./repair.ts";
+import { createWorkspace, repositoryName, repositorySchema } from "./repository.ts";
 import type { Secrets } from "./secrets.ts";
 import type { Stage } from "./stage.ts";
 import { StateFile } from "./state.ts";
 import { Toolbox } from "./tools.ts";
+import { assertRoute, type Verification } from "./verify.ts";
 
 export const inputSchema = z.object({
   repository: repositorySchema,
@@ -35,7 +31,7 @@ export const inputSchema = z.object({
 });
 export type WorkflowInput = z.input<typeof inputSchema>;
 
-export type RunResult = {
+export type RunResult = Candidate & {
   mode: "mock" | "live";
   model: string;
   incidentKey: string;
@@ -43,11 +39,10 @@ export type RunResult = {
   detail?: string;
   baseSha?: string;
   event: SdkEvent;
+  baseline?: Verification;
   baselineChecks?: Checks;
   investigation?: Stage;
   repair?: Stage;
-  regression?: Regression;
-  changedFiles?: ChangedFiles;
   patch?: string;
   publication?: Issue;
   durationMs: number;
@@ -81,6 +76,8 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
     const publishing = github !== undefined && !input.dryRun;
     // Запрещённый адрес и нехватка токена выясняются до расхода на модель.
     if (publishing) assertTarget(github, env.secrets.githubToken);
+    const { route } = event.tags;
+    if (input.phase === "repair") assertRoute(route);
 
     const state =
       input.statePath && !input.dryRun
@@ -100,10 +97,16 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
       const { outputBytes } = config;
       const application = new Application(workspace);
       if (input.phase === "repair") {
-        // На неисправной исходной версии падение нового теста ничего бы не доказало.
         await application.install();
-        result.baselineChecks = await application.runChecks();
-        if (!result.baselineChecks.passed) return "BASE_CHECKS_FAILED";
+        const [baseline, checks] = await Promise.all([
+          application.verify(route, baseSha),
+          application.runChecks(),
+        ]);
+        result.baseline = baseline;
+        result.baselineChecks = checks;
+        // На неисправной исходной версии падение нового теста ничего бы не доказало.
+        if (!checks.passed || !baseline.controlsPassed) return "BASE_CHECKS_FAILED";
+        if (baseline.targetPassed) return "ALREADY_FIXED";
       }
 
       const common = { event, incidentKey, session, config };
@@ -134,7 +137,12 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
       if (input.phase === "investigate") return publishing ? "ISSUE_OPENED" : "INVESTIGATED";
 
       await state?.save("REPAIRING", baseSha);
-      const writing = new Toolbox({ root, event, outputBytes, repair: { application, baseTests } });
+      const writing = new Toolbox({
+        root,
+        event,
+        outputBytes,
+        repair: { application, baseTests, baseSha },
+      });
       result.repair = await repair({ ...common, toolbox: writing }, stage);
       result.toolsHash = result.repair.toolsHash;
       result.changedFiles = await workspace.changedFiles();
@@ -143,13 +151,12 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
         if (result.repair.detail) result.detail = result.repair.detail;
         return result.repair.stop;
       }
-      const confirmed = await confirmRegression(workspace, application);
-      result.changedFiles = confirmed.changedFiles;
+      const title = `fix: ${stage.report?.title ?? incidentKey}`;
+      const refusal = await validateCandidate(workspace, application, result, { route, title });
       result.patch = await workspace.patch();
-      result.regression = confirmed.regression;
-      if (!confirmed.regression.failedOnBase) return "REGRESSION_NOT_REPRODUCED";
-      await state?.save("REGRESSION_CONFIRMED", baseSha);
-      return input.dryRun ? "DRY_RUN" : "REGRESSION_CONFIRMED";
+      if (refusal) return refusal;
+      await state?.save("VERIFIED_LOCAL", baseSha);
+      return input.dryRun ? "DRY_RUN" : "VERIFIED_LOCAL";
     } finally {
       await workspace.remove();
     }

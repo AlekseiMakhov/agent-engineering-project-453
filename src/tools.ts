@@ -92,6 +92,13 @@ export const repairTools: ToolDefinition[] = [
       "Возвращает passed и вывод до первой неудачи.",
     parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
   },
+  {
+    name: "verify_app",
+    description:
+      "Поднимает приложение из рабочей копии на пустой базе и независимо от тестов повторяет действие пользователя " +
+      "и контрольные функции. Возвращает результат каждого запроса и причины неудач в failures.",
+    parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+  },
 ];
 
 const writeFileArguments = z.object({ path: z.string(), content: z.string() });
@@ -108,7 +115,7 @@ type Options = {
   event: SdkEvent;
   outputBytes: number;
   /** Без этого раздела доступно только чтение. */
-  repair?: { application: Application; baseTests: ReadonlySet<string> };
+  repair?: { application: Application; baseTests: ReadonlySet<string>; baseSha: string };
 };
 
 /** Инструменты одного этапа: работают только с выбранным событием и рабочей копией. */
@@ -141,7 +148,16 @@ export class Toolbox {
     if (name === "read_file") return this.#readFile(args);
     if (this.#repair && name === "write_file") return this.#writeFile(args, this.#repair.baseTests);
     if (this.#repair && name === "run_checks") {
-      return this.#runChecks(this.#repair.application, signal);
+      const { application } = this.#repair;
+      return this.#runApplication(async () => ({ data: await application.runChecks(signal) }));
+    }
+    if (this.#repair && name === "verify_app") {
+      const { application, baseSha } = this.#repair;
+      return this.#runApplication(async () => {
+        const data = await application.verify(this.#event.tags.route, baseSha, signal);
+        const id = `verification:${data.runId}`;
+        return { data, evidence: [{ id, kind: "verification", value: data }] };
+      });
     }
     return failure("TOOL_DENIED");
   }
@@ -167,9 +183,11 @@ export class Toolbox {
     return { ok: true, data: { written: path } };
   }
 
-  async #runChecks(application: Application, signal?: AbortSignal): Promise<ToolResult> {
+  async #runApplication(
+    action: () => Promise<{ data: unknown; evidence?: Evidence[] }>,
+  ): Promise<ToolResult> {
     try {
-      return { ok: true, data: await application.runChecks(signal) };
+      return { ok: true, ...(await action()) };
     } catch (error) {
       if (error instanceof CodeError) return failure(error.code);
       throw error;

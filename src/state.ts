@@ -24,6 +24,7 @@ const stateSchema = identitySchema.extend({
     "ISSUE_OPENED",
     "REPAIRING",
     "REGRESSION_CONFIRMED",
+    "VERIFIED_LOCAL",
   ]),
   baseSha: z.string(),
   updatedAt: z.string(),

@@ -83,6 +83,18 @@ export class Workspace {
     return gitOutput(this.root, "diff", ...options, this.baseSha, "--", ...paths);
   }
 
+  /** Фиксирует кандидата локально. В GitHub этот коммит не отправляется. */
+  async commit(message: string): Promise<{ commitSha: string; treeSha: string }> {
+    const paths = Object.keys(await this.changedFiles());
+    await git(this.root, "add", "--", ...paths);
+    await git(this.root, "commit", "--quiet", "--no-verify", "--message", message);
+    const [commitSha, treeSha] = await Promise.all([
+      git(this.root, "rev-parse", "HEAD"),
+      git(this.root, "rev-parse", "HEAD^{tree}"),
+    ]);
+    return { commitSha, treeSha };
+  }
+
   /** Возвращает src и public к исходной версии на время действия, затем восстанавливает. */
   async withBaseSources<T>(action: () => Promise<T>): Promise<T> {
     const candidate = Object.entries(await this.changedFiles()).filter(
@@ -110,6 +122,15 @@ export class Workspace {
   }
 }
 
+const NAME = "incident-agent";
+const EMAIL = "agent@localhost";
+const identity = {
+  GIT_AUTHOR_NAME: NAME,
+  GIT_AUTHOR_EMAIL: EMAIL,
+  GIT_COMMITTER_NAME: NAME,
+  GIT_COMMITTER_EMAIL: EMAIL,
+};
+
 /** Git получает только PATH: ключи модели, токен и личные настройки ему не видны. */
 async function gitOutput(cwd: string, ...args: string[]): Promise<string> {
   // Код приложения мог изменить .git/config, поэтому запускаемые Git программы отключены.
@@ -120,6 +141,8 @@ async function gitOutput(cwd: string, ...args: string[]): Promise<string> {
     maxBuffer: 64 * 1024 * 1024,
     env: {
       PATH: process.env.PATH,
+      // Без автора Git ищет имя компьютера в сети и без неё ждёт пять секунд.
+      ...identity,
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",
@@ -163,8 +186,7 @@ async function fromFiles(root: string, files: Record<string, string>): Promise<v
   }
   await git(root, "init", "--quiet", "--initial-branch=main");
   await git(root, "add", "--all", "--force");
-  const author = ["-c", "user.name=incident-agent", "-c", "user.email=agent@localhost"];
-  await git(root, ...author, "commit", "--quiet", "--allow-empty", "--message=Base");
+  await git(root, "commit", "--quiet", "--allow-empty", "--message=Base");
 }
 
 async function fromUrl(root: string, url: string, ref: string | undefined): Promise<void> {

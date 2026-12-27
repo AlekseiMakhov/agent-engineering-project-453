@@ -12,7 +12,8 @@ import { runWorkflow, type RunResult } from "./workflow.ts";
 const SUCCESS = [
   "ISSUE_OPENED",
   "INVESTIGATED",
-  "REGRESSION_CONFIRMED",
+  "ALREADY_FIXED",
+  "VERIFIED_LOCAL",
   "DRY_RUN",
   "NEEDS_CONTEXT",
 ];
@@ -62,7 +63,20 @@ function printResult(result: RunResult, output: string): void {
   const { regression } = result;
   if (regression) {
     const outcome = regression.failedOnBase ? "упал на исходной версии" : "дефект не подтвердил";
-    console.log(`Регрессионный тест ${regression.testFiles.join(", ")}: ${outcome}`);
+    const fixed = regression.passedOnCandidate ? ", прошёл на кандидате" : "";
+    console.log(`Регрессионный тест ${regression.testFiles.join(", ")}: ${outcome}${fixed}`);
+  }
+  if (result.changedFiles) {
+    console.log(`Изменённые файлы: ${Object.keys(result.changedFiles).join(", ") || "нет"}`);
+  }
+  if (result.checks) {
+    console.log(`Тесты и линтер кандидата: ${result.checks.passed ? "прошли" : "не прошли"}`);
+  }
+  const { verification } = result;
+  if (verification) {
+    const passed = verification.checks.filter((item) => item.passed).length;
+    console.log(`Независимый сценарий: прошло ${passed} из ${verification.checks.length}`);
+    for (const failure of verification.failures) console.log(`  ${failure}`);
   }
   if (result.publication) console.log(`Issue: ${result.publication.issueUrl}`);
   console.log(`Журнал: ${output}`);

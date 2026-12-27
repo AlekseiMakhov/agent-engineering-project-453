@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { readRegression } from "../src/application.ts";
+import { readTestReport } from "../src/application.ts";
 import { applicationEnvironment, runCommand } from "../src/process.ts";
 import { temporaryDirectory } from "./helpers.ts";
 
@@ -70,12 +70,12 @@ const failed = (message: string) => ({ status: "failed", failureMessages: [messa
 
 test("падением считается только выполненный тест с ненулевым кодом", () => {
   const behaviour = suite([failed("AssertionError: expected 500 to be 200")]);
-  assert.equal(readRegression(behaviour, 1).failedOnBase, true);
-  assert.equal(readRegression(behaviour, 0).failedOnBase, false);
-  assert.equal(readRegression(behaviour, null).failedOnBase, false);
-  assert.equal(readRegression(undefined, 1).failedOnBase, false);
+  assert.equal(readTestReport(behaviour, 1).failedOnBase, true);
+  assert.equal(readTestReport(behaviour, 0).failedOnBase, false);
+  assert.equal(readTestReport(behaviour, null).failedOnBase, false);
+  assert.equal(readTestReport(undefined, 1).failedOnBase, false);
   assert.equal(
-    readRegression({ ...behaviour, numRuntimeErrorTestSuites: 1 }, 1).failedOnBase,
+    readTestReport({ ...behaviour, numRuntimeErrorTestSuites: 1 }, 1).failedOnBase,
     false,
   );
 });
@@ -88,7 +88,7 @@ test("ошибка импорта и сбой подготовки не подт
     suite([{ status: "skipped", failureMessages: [] }], "Server startup timed out"),
   ];
   for (const report of cases) {
-    const { failedOnBase, runtimeErrors } = readRegression(report, 1);
+    const { failedOnBase, runtimeErrors } = readTestReport(report, 1);
     assert.deepEqual([failedOnBase, runtimeErrors], [false, 1]);
   }
 });
