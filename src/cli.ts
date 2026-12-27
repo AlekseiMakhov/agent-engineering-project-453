@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { CodeError } from "./domain.ts";
+import { CodeError, eventSchema, incidentKey } from "./domain.ts";
 import { ingest, latestEvent } from "./ingest.ts";
 import { takeSecrets } from "./secrets.ts";
 import { writeJson } from "./state.ts";
@@ -57,12 +57,15 @@ async function investigateIncident(inputPath: string): Promise<void> {
     const incidents = await readIncidents(values.events);
     const incident = incidents.find((item) => item.key === values.incident);
     if (!incident) throw new CodeError("INCIDENT_NOT_FOUND", values.incident ?? "нужен --incident");
-    const event = latestEvent(incident);
-    input.event = event;
+    const latest = latestEvent(incident);
+    input.event = latest;
     // Исследуется тот код, который выдал ошибку, а не текущая вершина ветки.
-    input.repository = { ...(input.repository as object), ref: event.release };
+    input.repository = { ...(input.repository as object), ref: latest.release };
   }
   if (values["dry-run"]) input.dryRun = true;
+  // Своё состояние у каждого инцидента и версии приложения, чтобы запуски не мешали друг другу.
+  const event = eventSchema.parse(input.event);
+  input.statePath ??= `var/state/${incidentKey(event)}-${(event.release ?? "none").slice(0, 12)}.json`;
 
   const startedAt = new Date().toISOString();
   const result = await runWorkflow(input, { secrets: takeSecrets(), workRoot: "var/work" });

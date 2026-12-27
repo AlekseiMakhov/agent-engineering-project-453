@@ -14,6 +14,13 @@ export const repositorySchema = z.union([
 ]);
 export type Repository = z.infer<typeof repositorySchema>;
 
+/** Имя вида OWNER/NAME, чтобы запуски с GitHub и без него делили одно состояние. */
+export function repositoryName(repository: Repository): string {
+  if (!("url" in repository)) return "files";
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(repository.url);
+  return match?.[1] ?? repository.url;
+}
+
 export type Workspace = { root: string; baseSha: string; remove(): Promise<void> };
 
 /** Git получает только PATH: ключи модели, токен и личные настройки ему не видны. */

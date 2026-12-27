@@ -216,7 +216,10 @@ test("CLI берёт последнее событие инцидента и е�
   writeFileSync(file("input.json"), JSON.stringify(input));
   const cli = new URL("../src/cli.ts", import.meta.url).pathname;
   const run = (...args: string[]) =>
-    promisify(execFile)(process.execPath, [cli, "--events", file("events.jsonl"), ...args]);
+    // Отдельный рабочий каталог, чтобы тест не писал в var/ проекта.
+    promisify(execFile)(process.execPath, [cli, "--events", file("events.jsonl"), ...args], {
+      cwd: directory,
+    });
 
   const listed = await run();
   assert.ok(listed.stdout.startsWith(`${key}  /api/search  событий: 2`));
@@ -227,5 +230,6 @@ test("CLI берёт последнее событие инцидента и е�
   const result = JSON.parse(readFileSync(file("run.json"), "utf8")) as RunResult;
   assert.deepEqual([result.stop, result.baseSha], ["INVESTIGATED", sha]);
   assert.equal(result.event.event_id, "e1");
+  assert.deepEqual(readdirSync(file("var/state")), [`${key}-${sha.slice(0, 12)}.json`]);
   await assert.rejects(run(...options, "--incident", "none"), /INCIDENT_NOT_FOUND/);
 });

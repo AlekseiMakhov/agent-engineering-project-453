@@ -45,6 +45,8 @@ export function assertTarget(github: GitHubTarget, token: string | undefined): v
 /** Ответ потерян или сервер отказал: запись могла выполниться, нужна сверка. */
 class UncertainError extends Error {}
 
+class NotFoundError extends CodeError {}
+
 function createClient(github: GitHubTarget, token: string | undefined) {
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
@@ -67,7 +69,10 @@ function createClient(github: GitHubTarget, token: string | undefined) {
     if (response.status >= 500) throw new UncertainError(`${method} ${path}: ${response.status}`);
     if (!response.ok) {
       const { message } = (await response.json().catch(() => ({}))) as { message?: string };
-      throw new CodeError("GITHUB_ERROR", `${method} ${path}: ${response.status} ${message ?? ""}`);
+      const detail = `${method} ${path}: ${response.status} ${message ?? ""}`;
+      // 410 GitHub возвращает для удалённого issue.
+      const missing = response.status === 404 || response.status === 410;
+      throw new (missing ? NotFoundError : CodeError)("GITHUB_ERROR", detail);
     }
     return response.json();
   };
@@ -101,6 +106,25 @@ async function findIssue(request: Client, key: string): Promise<Issue | undefine
   const closed = (item: { state?: string | undefined }) => (item.state === "closed" ? 1 : 0);
   const [found] = matches.toSorted((a, b) => closed(a) - closed(b) || a.number - b.number);
   return found && { issueUrl: found.html_url, issueNumber: found.number };
+}
+
+/**
+ * Проверяет сохранённую ссылку напрямую: этот запрос видит issue раньше списка.
+ * Номер из файла не принимается на веру, в issue должен стоять тот же ключ.
+ */
+async function readKnownIssue(
+  request: Client,
+  key: string,
+  number: number,
+): Promise<Issue | undefined> {
+  try {
+    const item = issueSchema.parse(await retry(() => request("GET", `/issues/${number}`)));
+    if (item.pull_request || !item.body?.includes(marker(key))) return undefined;
+    return { issueUrl: item.html_url, issueNumber: item.number };
+  } catch (error) {
+    if (error instanceof NotFoundError) return undefined;
+    throw error;
+  }
 }
 
 /** Ждёт, пока созданное issue станет видно в списке. */
@@ -186,6 +210,8 @@ export async function publishIssue(options: {
   incidentKey: string;
   github: GitHubTarget;
   token?: string | undefined;
+  /** Номер issue из прошлого запуска. */
+  knownNumber?: number | undefined;
 }): Promise<Issue> {
   const { evidence, incidentKey, github, token } = options;
   assertTarget(github, token);
@@ -195,7 +221,10 @@ export async function publishIssue(options: {
   const request = createClient(github, token);
   const body = renderIssue(verdict.report, evidence, github);
   const title = plain(verdict.report.title.replace(/\s+/g, " "));
-  const existing = await findIssue(request, incidentKey);
+  const { knownNumber } = options;
+  const existing =
+    (await findIssue(request, incidentKey)) ??
+    (knownNumber && (await readKnownIssue(request, incidentKey, knownNumber)));
   if (existing) return existing;
   for (let attempt = 1; ; attempt += 1) {
     try {

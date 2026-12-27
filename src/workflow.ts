@@ -10,9 +10,9 @@ import {
 import { assertTarget, githubSchema, publishIssue, type Issue } from "./github.ts";
 import { investigate, type Stage } from "./investigate.ts";
 import { createModel, modelSchema } from "./model.ts";
-import { createWorkspace, repositorySchema } from "./repository.ts";
+import { createWorkspace, repositoryName, repositorySchema } from "./repository.ts";
 import type { Secrets } from "./secrets.ts";
-import { loadState, writeJson } from "./state.ts";
+import { StateFile } from "./state.ts";
 import { Toolbox } from "./tools.ts";
 
 export const inputSchema = z.object({
@@ -69,24 +69,20 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
     // Запрещённый адрес и нехватка токена выясняются до расхода на модель.
     if (publishing) assertTarget(github, env.secrets.githubToken);
 
-    const repository = "url" in input.repository ? input.repository.url : "files";
-    const identity = {
-      repository: github?.repository ?? repository,
-      incidentKey,
-      release: event.release ?? "",
-    };
-    const statePath = input.dryRun ? undefined : input.statePath;
-    if (statePath) await loadState(statePath, identity);
-    const save = async (stage: string) => {
-      if (!statePath) return;
-      const { baseSha, publication } = result;
-      const updatedAt = new Date().toISOString();
-      await writeJson(statePath, { ...identity, stage, baseSha, updatedAt, publication });
-    };
+    const state =
+      input.statePath && !input.dryRun
+        ? await StateFile.open(input.statePath, {
+            repository: github?.repository ?? repositoryName(input.repository),
+            incidentKey,
+            release: event.release ?? "",
+          })
+        : undefined;
 
     const workspace = await createWorkspace(input.repository, event, env.workRoot);
     try {
-      result.baseSha = workspace.baseSha;
+      const { baseSha } = workspace;
+      result.baseSha = baseSha;
+      await state?.save("INVESTIGATING", baseSha);
       const toolbox = new Toolbox({
         root: workspace.root,
         event,
@@ -102,8 +98,8 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
       if (input.dryRun) return "DRY_RUN";
       // Вопросы попадают в issue для человека, а итог явно говорит, что причина не найдена.
       const needsContext = stage.report?.decision === "needs_context";
+      await state?.save("INVESTIGATED", baseSha);
       if (!publishing) {
-        await save("INVESTIGATED");
         return needsContext ? "NEEDS_CONTEXT" : "INVESTIGATED";
       }
       result.publication = await publishIssue({
@@ -112,8 +108,9 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
         incidentKey,
         github,
         token: env.secrets.githubToken,
+        knownNumber: state?.publication?.issueNumber,
       });
-      await save("ISSUE_OPENED");
+      await state?.save("ISSUE_OPENED", baseSha, result.publication);
       return needsContext ? "NEEDS_CONTEXT" : "ISSUE_OPENED";
     } finally {
       await workspace.remove();
