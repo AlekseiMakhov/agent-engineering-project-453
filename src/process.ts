@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { dirname, delimiter } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -19,6 +20,8 @@ export type CommandOptions = {
 };
 
 const groups = new Set<number>();
+/** Рабочие каталоги, которые нужно удалить, даже если программу прервали. */
+export const temporaryDirectories = new Set<string>();
 
 function killGroup(pid: number, signal: NodeJS.Signals): void {
   try {
@@ -31,6 +34,8 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 
 process.on("exit", () => {
   for (const pid of groups) killGroup(pid, "SIGKILL");
+  for (const path of temporaryDirectories)
+    rmSync(path, { recursive: true, force: true, maxRetries: 3 });
 });
 
 /** Прерывание программы проходит через `exit`, где завершаются дочерние процессы. */

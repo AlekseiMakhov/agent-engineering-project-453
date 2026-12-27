@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { check } from "../src/check.ts";
 import { incidentKey } from "../src/domain.ts";
 import { repositoryName } from "../src/repository.ts";
 import { StateFile } from "../src/state.ts";
 import type { RunResult } from "../src/workflow.ts";
+import { makeRepairInput } from "./application-fixture.ts";
 import {
   files,
   makeEnvironment,
@@ -123,12 +125,17 @@ async function freePort(): Promise<number> {
 }
 
 /** Запускает агента отдельным процессом, как это делает `make start`. */
-async function startAgent(t: TestContext, cwd: string) {
+async function startAgent(t: TestContext, cwd: string, store = "") {
   const port = await freePort();
   const main = new URL("../src/main.ts", import.meta.url).pathname;
   const agent = spawn(process.execPath, [main], {
     cwd,
-    env: { PATH: process.env.PATH, HOST: "127.0.0.1", PORT: String(port) },
+    env: {
+      PATH: process.env.PATH,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      ...(store ? { APP_PNPM_STORE: store } : {}),
+    },
     stdio: ["ignore", "pipe", "inherit"],
   });
   t.after(() => agent.kill("SIGKILL"));
@@ -168,4 +175,18 @@ test("потеря ответа, повтор и перезапуск прогр
   );
   assert.equal(state.issues.length, 1);
   assert.equal(readJson(statePath).publication.issueUrl, lost.publication?.issueUrl);
+});
+
+test("прерванный агент не оставляет рабочую копию", async (t) => {
+  const directory = temporaryDirectory(t);
+  const work = join(directory, "var/work");
+  const copies = () => (existsSync(work) ? readdirSync(work) : []);
+  const store = resolve(process.env.APP_PNPM_STORE ?? "var/pnpm-store");
+  const agent = await startAgent(t, directory, store);
+  const interrupted = assert.rejects(agent.run(makeRepairInput([])));
+  while (copies().length === 0) await sleep(10);
+  await sleep(300);
+  await agent.stop();
+  await interrupted;
+  assert.deepEqual(copies(), []);
 });

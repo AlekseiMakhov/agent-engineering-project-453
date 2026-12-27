@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { APPLICATION_DIRECTORIES, isWritable } from "./access.ts";
 import { CodeError, type SdkEvent } from "./domain.ts";
+import { temporaryDirectories } from "./process.ts";
 
 const run = promisify(execFile);
 
@@ -134,7 +135,7 @@ export class Workspace {
   }
 
   async remove(): Promise<void> {
-    await rm(this.#directory, { recursive: true, force: true, maxRetries: 3 });
+    await removeDirectory(this.#directory);
   }
 }
 
@@ -221,6 +222,11 @@ async function fromUrl(root: string, url: string, ref: string | undefined): Prom
   await git(root, "checkout", "--quiet", "--detach", sha);
 }
 
+async function removeDirectory(directory: string): Promise<void> {
+  await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  temporaryDirectories.delete(directory);
+}
+
 /** Создаёт отдельную Git-копию приложения и сверяет её ревизию с релизом события. */
 export async function createWorkspace(
   repository: Repository,
@@ -229,6 +235,7 @@ export async function createWorkspace(
 ): Promise<Workspace> {
   await mkdir(workRoot, { recursive: true });
   const directory = await realpath(await mkdtemp(join(workRoot, "run-")));
+  temporaryDirectories.add(directory);
   const root = join(directory, "app");
   try {
     await mkdir(root);
@@ -249,7 +256,7 @@ export async function createWorkspace(
     const tests = await git(root, "ls-tree", "-r", "--name-only", "-z", baseSha, "--", "tests");
     return new Workspace(directory, baseSha, tests.split("\0").filter(Boolean));
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    await removeDirectory(directory);
     throw error;
   }
 }
