@@ -100,9 +100,11 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
         return stage.stop;
       }
       if (input.dryRun) return "DRY_RUN";
+      // Вопросы попадают в issue для человека, а итог явно говорит, что причина не найдена.
+      const needsContext = stage.report?.decision === "needs_context";
       if (!publishing) {
         await save("INVESTIGATED");
-        return "INVESTIGATED";
+        return needsContext ? "NEEDS_CONTEXT" : "INVESTIGATED";
       }
       result.publication = await publishIssue({
         report: stage.report,
@@ -112,7 +114,7 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
         token: env.secrets.githubToken,
       });
       await save("ISSUE_OPENED");
-      return "ISSUE_OPENED";
+      return needsContext ? "NEEDS_CONTEXT" : "ISSUE_OPENED";
     } finally {
       await workspace.remove();
     }

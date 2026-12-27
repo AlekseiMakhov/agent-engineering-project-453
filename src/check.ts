@@ -7,6 +7,7 @@ import {
   incidentKey as keyOf,
 } from "./domain.ts";
 import { githubSchema, publishIssue } from "./github.ts";
+import { ingest } from "./ingest.ts";
 import { investigate } from "./investigate.ts";
 import { createModel, modelSchema } from "./model.ts";
 import { createWorkspace, repositorySchema } from "./repository.ts";
@@ -22,6 +23,10 @@ const toolsSchema = stageSchema.extend({
   calls: z.array(z.object({ name: z.string(), arguments: z.unknown() })),
 });
 const investigateSchema = stageSchema.extend({ model: modelSchema });
+const ingestSchema = z.object({
+  events: z.string(),
+  filters: z.object({ runId: z.string().optional(), release: z.string().optional() }).optional(),
+});
 const publishSchema = z.object({
   report: z.unknown(),
   evidence: z.array(evidenceSchema),
@@ -48,6 +53,13 @@ type Operation = (body: Record<string, unknown>, env: Environment) => Promise<un
 
 const operations = new Map<unknown, Operation>([
   ["run", (body, env) => runWorkflow(body.input, env)],
+  [
+    "ingest",
+    async (body) => {
+      const { events, filters } = ingestSchema.parse(body);
+      return ingest(events, filters);
+    },
+  ],
   [
     "tools",
     async (body, env) => {

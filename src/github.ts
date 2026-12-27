@@ -141,7 +141,11 @@ function renderIssue(report: Report, evidence: Evidence[], github: GitHubTarget)
   const section = (title: string, lines: string[]) =>
     lines.length > 0 ? [`## ${title}`, "", ...lines, ""] : [];
 
+  const incomplete = report.decision === "needs_context";
   return [
+    ...(incomplete
+      ? ["> Данных для вывода о причине не хватило, нужны ответы на вопросы.", ""]
+      : []),
     ...section("Событие", [
       `- Событие: \`event:${event.event_id}\``,
       `- Маршрут: \`${failure.route}\``,

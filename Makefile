@@ -1,6 +1,8 @@
-.PHONY: setup start test lint format run
+.PHONY: setup start test lint format incidents run
 
 INPUT ?= var/run-input.json
+EVENTS ?=
+INCIDENT ?=
 
 setup:
 	npm ci
@@ -14,5 +16,7 @@ lint:
 	npx oxfmt --check .
 format:
 	npx oxfmt .
+incidents:
+	@node src/cli.ts --events $(EVENTS) $(ARGS)
 run:
-	@node --env-file-if-exists=.env src/cli.ts --input $(INPUT) $(ARGS)
+	@node --env-file-if-exists=.env src/cli.ts --input $(INPUT) $(if $(EVENTS),--events $(EVENTS) --incident $(INCIDENT)) $(ARGS)

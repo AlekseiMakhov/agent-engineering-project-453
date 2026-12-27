@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { check } from "../src/check.ts";
 import { incidentKey, type Evidence } from "../src/domain.ts";
 import type { RunResult } from "../src/workflow.ts";
@@ -178,4 +180,52 @@ test("неверный отчёт и запрещённый репозитори
     assert.equal(reply.error, "GITHUB_TARGET_DENIED", repository);
   }
   assert.deepEqual(state.calls, []);
+});
+
+test("недостаток данных даёт явный исход и issue с вопросами", async (t) => {
+  const { path } = makeRepository(t);
+  const { github, state } = await startFakeGitHub(t, path);
+  const report = makeReport(undefined, {
+    decision: "needs_context",
+    hypotheses: [],
+    questions: ["Кто формирует запрос?"],
+  });
+  const replies = [{ calls: [readEvent, readSearch] }, { report }];
+  const run = async (overrides: object) => {
+    const input = makeInput({ model: { provider: "scripted", replies }, ...overrides });
+    return (await check({ operation: "run", input }, makeEnvironment(t))) as RunResult;
+  };
+  assert.equal((await run({})).stop, "NEEDS_CONTEXT");
+  const published = await run({ github });
+  assert.equal(published.stop, "NEEDS_CONTEXT");
+  assert.equal(published.publication?.issueNumber, 1);
+  assert.ok(state.issues[0]!.body.includes("Кто формирует запрос?"));
+  assert.ok(state.issues[0]!.body.startsWith("> Данных для вывода о причине не хватило"));
+});
+
+test("CLI берёт последнее событие инцидента и его ревизию из журнала", async (t) => {
+  const { path, sha } = makeRepository(t);
+  const directory = temporaryDirectory(t);
+  const file = (name: string) => join(directory, name);
+  const events = [
+    makeEvent({ event_id: "old", release: "f".repeat(40), timestamp: 1 }),
+    makeEvent({ release: sha }),
+  ];
+  writeFileSync(file("events.jsonl"), `${events.map((e) => JSON.stringify(e)).join("\n")}\n{`);
+  const input = { ...makeInput({ repository: { url: path, ref: "APP_BASE_SHA" } }), event: {} };
+  writeFileSync(file("input.json"), JSON.stringify(input));
+  const cli = new URL("../src/cli.ts", import.meta.url).pathname;
+  const run = (...args: string[]) =>
+    promisify(execFile)(process.execPath, [cli, "--events", file("events.jsonl"), ...args]);
+
+  const listed = await run();
+  assert.ok(listed.stdout.startsWith(`${key}  /api/search  событий: 2`));
+  assert.ok(listed.stderr.includes("Строка 3 не прочитана: INVALID_JSON"));
+
+  const options = ["--input", file("input.json"), "--output", file("run.json")];
+  await run(...options, "--incident", key);
+  const result = JSON.parse(readFileSync(file("run.json"), "utf8")) as RunResult;
+  assert.deepEqual([result.stop, result.baseSha], ["INVESTIGATED", sha]);
+  assert.equal(result.event.event_id, "e1");
+  await assert.rejects(run(...options, "--incident", "none"), /INCIDENT_NOT_FOUND/);
 });

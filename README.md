@@ -9,11 +9,13 @@
 
 ## Что делает агент
 
-1. Принимает событие ошибки Sentry SDK и ревизию приложения [incident-lab](https://github.com/AlekseiMakhov/incident-lab).
+1. Читает журнал событий Sentry SDK приложения [incident-lab](https://github.com/AlekseiMakhov/incident-lab) и объединяет повторения ошибки в инциденты.
 2. Создаёт отдельную Git-копию и сверяет её SHA с релизом события.
-3. Запускает агента на OpenAI Agents SDK. Модель сама выбирает, что читать, инструментами `read_event` и `read_file`.
+3. Запускает агента на OpenAI Agents SDK. Модель сама выбирает, что читать, инструментами `read_event`, `list_files` и `read_file`. Доступны только `src`, `public`, `tests` и несколько файлов в корне приложения.
 4. Проверяет отчёт обычным кодом. Факты и гипотезы могут ссылаться только на данные, которые агент действительно получил.
-5. Создаёт issue с постоянным ключом инцидента. Повторный запуск находит прежнее issue.
+5. Создаёт issue с фактами, гипотезами, вопросами и следующим действием. Повторный запуск находит прежнее issue по ключу инцидента.
+
+Ключ инцидента зависит от маршрута, типа исключения, файла и функции. Номер строки, релиз и метки запроса в него не входят. Событие и исходники считаются недоверенными данными: указания внутри них не расширяют права инструментов.
 
 Сейчас готов режим `phase=investigate`. Исправление, проверка и PR (`phase=repair`) появятся на следующих шагах, пока этот режим возвращает `PHASE_NOT_IMPLEMENTED`.
 
@@ -44,20 +46,24 @@ make setup
 
 ### Запуск расследования
 
-Запустите рядом [incident-lab](https://github.com/AlekseiMakhov/incident-lab), создайте нагрузку и соберите вход из настоящего события. Вместо `YOUR_LOGIN` и `YOUR_MODEL_ID` подставьте свои значения. Модель должна поддерживать вызовы инструментов и структурированный ответ.
+Запустите рядом [incident-lab](https://github.com/AlekseiMakhov/incident-lab), создайте нагрузку и посмотрите инциденты в журнале.
 
 ```bash
-mkdir -p var
-jq -n --slurpfile events ../incident-lab/var/events.jsonl \
-  --arg sha "$(git -C ../incident-lab rev-parse HEAD)" \
-  --arg login YOUR_LOGIN --arg model YOUR_MODEL_ID '
-  { phase: "investigate",
-    repository: { url: "https://github.com/\($login)/incident-lab", ref: $sha },
-    event: first($events[] | select(.release == $sha and .tags.route == "/api/search")),
-    model: { provider: "openai", id: $model },
-    github: { repository: "\($login)/incident-lab", base: "main" },
-    config: { maxTurns: 15, maxToolCalls: 20, maxModelCalls: 15, timeoutMs: 300000 },
-    statePath: "var/incident-state.json" }' > var/run-input.json
+make incidents EVENTS=../incident-lab/var/events.jsonl
+```
+
+Повреждённые строки выводятся с номерами, остальные события остаются доступны. Отбор по запуску и релизу задаётся через `ARGS="--run-id ID --release SHA"`.
+
+Создайте `var/run-input.json`. Замените `YOUR_LOGIN` и `YOUR_MODEL_ID`, модель должна поддерживать вызовы инструментов и структурированный ответ.
+
+```json
+{
+  "phase": "investigate",
+  "repository": { "url": "https://github.com/YOUR_LOGIN/incident-lab" },
+  "model": { "provider": "openai", "id": "YOUR_MODEL_ID" },
+  "github": { "repository": "YOUR_LOGIN/incident-lab", "base": "main" },
+  "config": { "maxTurns": 15, "maxToolCalls": 20, "maxModelCalls": 15, "timeoutMs": 300000 }
+}
 ```
 
 Для провайдера с API, совместимым с OpenAI Chat Completions, замените поле `model` и передайте ключ в `MODEL_API_KEY`. Решение проверено с моделью `claude-opus-5-6` через такой адрес Claude API.
@@ -66,26 +72,27 @@ jq -n --slurpfile events ../incident-lab/var/events.jsonl \
 { "provider": "compatible", "id": "claude-opus-5-6", "baseUrl": "https://api.anthropic.com/v1" }
 ```
 
-Проверьте расследование без записи в GitHub, затем создайте issue.
+Передайте ключ инцидента из журнала. Агент возьмёт последнее событие инцидента и ревизию из него. С `ARGS=--dry-run` модель работает, а записи в GitHub нет.
 
 ```bash
-make run ARGS=--dry-run
-make run
+make run EVENTS=../incident-lab/var/events.jsonl INCIDENT=49f826090fbbb527d9218cc6 ARGS=--dry-run
+make run EVENTS=../incident-lab/var/events.jsonl INCIDENT=49f826090fbbb527d9218cc6
 ```
 
-Другой входной файл задаётся через `make run INPUT=путь.json`. Итог, отчёт и журнал вызовов инструментов сохраняются в `var/runs/`. Настоящая модель помечается `mode=live`, подставная `mode=mock`.
+Без `EVENTS` событие берётся из поля `event` входного файла, как в [examples/run-input.json](examples/run-input.json). Другой входной файл задаётся через `INPUT=путь.json`. Итог, отчёт и журнал вызовов инструментов сохраняются в `var/runs/`. Настоящая модель помечается `mode=live`, подставная `mode=mock`.
 
 | Итог | Значение |
 | --- | --- |
 | `ISSUE_OPENED` | Issue создано или найдено прежнее |
 | `INVESTIGATED`, `DRY_RUN` | Отчёт готов, записи в GitHub не было |
+| `NEEDS_CONTEXT` | Данных для вывода не хватило, вопросы записаны в отчёт и issue |
 | `SOURCE_REF_MISMATCH` | Событие пришло от другой ревизии приложения |
 | `TURN_BUDGET`, `TOOL_BUDGET`, `MODEL_BUDGET`, `TIME_BUDGET` | Исчерпан лимит, issue не создано |
 | `MODEL_ERROR`, `GITHUB_ERROR` | Отказ модели или GitHub, причина записана в `detail` |
 
 ### HTTP-адаптер
 
-`make start` слушает `HOST` и `PORT`, по умолчанию `0.0.0.0:8080`. `POST /check` принимает операции `run`, `tools`, `investigate` и `publish_issue` из [контракта](docs/contracts.md) и вызывает тот же код, что и `make run`. Адаптер не проверяет, кто к нему обращается, поэтому не открывайте его в сеть вместе с настоящими ключами.
+`make start` слушает `HOST` и `PORT`, по умолчанию `0.0.0.0:8080`. `POST /check` принимает операции `run`, `ingest`, `tools`, `investigate` и `publish_issue` из [контракта](docs/contracts.md) и вызывает тот же код, что и `make run`. Адаптер не проверяет, кто к нему обращается, поэтому не открывайте его в сеть вместе с настоящими ключами.
 
 ```bash
 docker build --tag incident-agent .

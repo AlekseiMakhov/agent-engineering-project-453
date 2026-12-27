@@ -93,3 +93,27 @@ test("большой файл, большой ответ и чужой инст�
     truncated: true,
   });
 });
+
+test("list_files показывает только читаемые файлы приложения", (t) => {
+  const outside = temporaryDirectory(t);
+  writeFiles(outside, { "key.ts": "secret" });
+  const { root, toolbox } = makeToolbox(t, {
+    "src/deep/a.ts": "",
+    "tests/a.test.ts": "",
+    "src/.env": "KEY=1",
+    "src/node_modules/x.js": "",
+    ".git/config": "",
+    ".github/workflows/check.yml": "",
+    Dockerfile: "",
+  });
+  symlinkSync(outside, join(root, "src/linked"));
+  symlinkSync(join(outside, "key.ts"), join(root, "src/link.ts"));
+  const result = toolbox.call("list_files", {});
+  assert.deepEqual(result, {
+    ok: true,
+    data: ["README.md", "public/api.js", "src/deep/a.ts", "src/search.ts", "tests/a.test.ts"],
+  });
+  for (const path of result.ok ? (result.data as string[]) : []) {
+    assert.equal(errorOf(toolbox.call("read_file", { path })), "OK", path);
+  }
+});

@@ -10,7 +10,9 @@ export const reportSchema = z.object({
     .max(200)
     .refine((title) => title.trim() !== ""),
   facts: z.array(factSchema),
-  hypotheses: z.array(factSchema.extend({ check: z.string() })),
+  hypotheses: z.array(
+    factSchema.extend({ check: z.string().refine((check) => check.trim() !== "") }),
+  ),
   questions: z.array(z.string()),
   action: z.string(),
   decision: z.enum(["repair", "needs_context"]).default("repair"),

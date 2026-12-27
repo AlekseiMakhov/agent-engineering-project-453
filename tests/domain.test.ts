@@ -54,6 +54,10 @@ test("нарушения отчёта дают коды контракта", () 
     ["INVALID_REPORT", makeReport(undefined, { title: "  " })],
     ["INVALID_REPORT", makeReport(undefined, { title: "я".repeat(201) })],
     ["INVALID_REPORT", makeReport(undefined, { decision: "merge" })],
+    [
+      "INVALID_REPORT",
+      makeReport(undefined, { hypotheses: [{ claim: "c", refs: ["event:e1"], check: " " }] }),
+    ],
     ["UNKNOWN_EVIDENCE", makeReport(["event:missing"])],
     ["UNKNOWN_EVIDENCE", makeReport([])],
     ["UNKNOWN_EVIDENCE", makeReport(undefined, { facts: [{ claim: " ", refs: ["event:e1"] }] })],

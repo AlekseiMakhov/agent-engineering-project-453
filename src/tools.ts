@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { sha256, type Evidence, type SdkEvent } from "./domain.ts";
@@ -28,6 +28,16 @@ export const toolDefinitions: ToolDefinition[] = [
   {
     name: "read_event",
     description: "Возвращает событие ошибки, выбранное для расследования, и его свидетельство.",
+    parameters: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_files",
+    description: "Возвращает пути всех файлов приложения, доступных для чтения через read_file.",
     parameters: {
       type: "object",
       properties: {},
@@ -96,6 +106,7 @@ export class Toolbox {
 
   #dispatch(name: string, args: unknown): ToolResult {
     if (name === "read_event") return this.#readEvent();
+    if (name === "list_files") return this.#listFiles();
     if (name === "read_file") return this.#readFile(args);
     return failure("TOOL_DENIED");
   }
@@ -107,6 +118,25 @@ export class Toolbox {
       data: this.#event,
       evidence: [{ id, kind: "event", value: this.#event }],
     };
+  }
+
+  #listFiles(): ToolResult {
+    const paths = READABLE_FILES.filter((path) =>
+      lstatSync(join(this.#root, path), { throwIfNoEntry: false })?.isFile(),
+    );
+    const visit = (directory: string) => {
+      const info = lstatSync(join(this.#root, directory), { throwIfNoEntry: false });
+      if (!info?.isDirectory()) return;
+      for (const entry of readdirSync(join(this.#root, directory), { withFileTypes: true })) {
+        const path = `${directory}/${entry.name}`;
+        // Ссылка здесь не каталог и не файл, поэтому обход за неё не выходит.
+        if (!isReadable(path)) continue;
+        if (entry.isDirectory()) visit(path);
+        else if (entry.isFile()) paths.push(path);
+      }
+    };
+    for (const directory of READABLE_DIRECTORIES) visit(directory);
+    return { ok: true, data: paths.toSorted() };
   }
 
   #readFile(args: unknown): ToolResult {
