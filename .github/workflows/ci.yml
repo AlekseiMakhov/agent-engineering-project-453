@@ -20,6 +20,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - run: npm install --global pnpm@12.11.2
       - run: make setup
       - run: make lint
       - run: make test
@@ -32,4 +33,5 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --tag incident-agent .
-      - run: docker run --rm incident-agent make test
+      # Автопроверка запускает образ без сети.
+      - run: docker run --rm --network none incident-agent make test

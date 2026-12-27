@@ -18,7 +18,13 @@ const publicationSchema = z.object({
 });
 
 const stateSchema = identitySchema.extend({
-  stage: z.enum(["INVESTIGATING", "INVESTIGATED", "ISSUE_OPENED"]),
+  stage: z.enum([
+    "INVESTIGATING",
+    "INVESTIGATED",
+    "ISSUE_OPENED",
+    "REPAIRING",
+    "REGRESSION_CONFIRMED",
+  ]),
   baseSha: z.string(),
   updatedAt: z.string(),
   publication: publicationSchema.optional(),

@@ -3,11 +3,19 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { CodeError, eventSchema, incidentKey } from "./domain.ts";
 import { ingest, latestEvent } from "./ingest.ts";
+import { exitOnSignals } from "./process.ts";
 import { takeSecrets } from "./secrets.ts";
+import type { Stage } from "./stage.ts";
 import { writeJson } from "./state.ts";
 import { runWorkflow, type RunResult } from "./workflow.ts";
 
-const SUCCESS = ["ISSUE_OPENED", "INVESTIGATED", "DRY_RUN", "NEEDS_CONTEXT"];
+const SUCCESS = [
+  "ISSUE_OPENED",
+  "INVESTIGATED",
+  "REGRESSION_CONFIRMED",
+  "DRY_RUN",
+  "NEEDS_CONTEXT",
+];
 const USAGE = `Использование:
   node src/cli.ts --events СОБЫТИЯ.jsonl [--run-id ID] [--release SHA]
       показать инциденты журнала
@@ -33,19 +41,28 @@ async function readIncidents(path: string) {
   return incidents;
 }
 
+function printStage(title: string, stage: Stage): void {
+  console.log(`${title}: обращений к модели ${stage.turns}, вызовов инструментов ${stage.calls}`);
+  for (const { name, args, result } of stage.trace) {
+    // Полное содержимое файла остаётся в журнале.
+    const shown = JSON.stringify({ ...(args as object), content: undefined });
+    console.log(`  ${name} ${shown} -> ${result.ok ? "ok" : result.error}`);
+  }
+  if (stage.validationErrors.length > 0) {
+    console.log(`Отклонённые отчёты: ${stage.validationErrors.join(", ")}`);
+  }
+  if (stage.report) console.log(`Решение: ${stage.report.decision}. ${stage.report.title}`);
+}
+
 function printResult(result: RunResult, output: string): void {
-  const { investigation: stage } = result;
   console.log(`Итог: ${result.stop} (mode=${result.mode}, модель ${result.model})`);
   if (result.detail) console.log(`Причина: ${result.detail}`);
-  if (stage) {
-    console.log(`Обращений к модели: ${stage.turns}, вызовов инструментов: ${stage.calls}`);
-    for (const { name, args, result: reply } of stage.trace) {
-      console.log(`  ${name} ${JSON.stringify(args)} -> ${reply.ok ? "ok" : reply.error}`);
-    }
-    if (stage.validationErrors.length > 0) {
-      console.log(`Отклонённые отчёты: ${stage.validationErrors.join(", ")}`);
-    }
-    if (stage.report) console.log(`Решение: ${stage.report.decision}. ${stage.report.title}`);
+  if (result.investigation) printStage("Расследование", result.investigation);
+  if (result.repair) printStage("Исправление", result.repair);
+  const { regression } = result;
+  if (regression) {
+    const outcome = regression.failedOnBase ? "упал на исходной версии" : "дефект не подтвердил";
+    console.log(`Регрессионный тест ${regression.testFiles.join(", ")}: ${outcome}`);
   }
   if (result.publication) console.log(`Issue: ${result.publication.issueUrl}`);
   console.log(`Журнал: ${output}`);
@@ -76,6 +93,7 @@ async function investigateIncident(inputPath: string): Promise<void> {
   process.exitCode = SUCCESS.includes(result.stop) ? 0 : 1;
 }
 
+exitOnSignals();
 try {
   if (values.input) {
     await investigateIncident(values.input);

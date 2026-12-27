@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { APPLICATION_DIRECTORIES, isWritable } from "./access.ts";
 import { CodeError, type SdkEvent } from "./domain.ts";
 
 const run = promisify(execFile);
@@ -21,13 +22,102 @@ export function repositoryName(repository: Repository): string {
   return match?.[1] ?? repository.url;
 }
 
-export type Workspace = { root: string; baseSha: string; remove(): Promise<void> };
+export type ChangedFiles = Record<string, string>;
+
+/** Отдельная копия приложения. Действующий стенд и клон пользователя она не затрагивает. */
+export class Workspace {
+  readonly root: string;
+  /** Домашний и временный каталог для команд приложения. */
+  readonly home: string;
+  readonly baseSha: string;
+  /** Тесты исходной версии, менять их нельзя. */
+  readonly baseTests: ReadonlySet<string>;
+  readonly #directory: string;
+
+  constructor(directory: string, baseSha: string, baseTests: string[]) {
+    this.#directory = directory;
+    this.root = join(directory, "app");
+    this.home = join(directory, "home");
+    this.baseSha = baseSha;
+    this.baseTests = new Set(baseTests);
+  }
+
+  /** Все пути, отличающиеся от исходного SHA, кроме исключённых из Git. */
+  async #changedPaths(): Promise<string[]> {
+    const [changed, added] = await Promise.all([
+      git(this.root, "diff", "--name-only", "--no-renames", "-z", this.baseSha),
+      git(this.root, "ls-files", "--others", "--exclude-standard", "-z"),
+    ]);
+    const paths = `${changed}\0${added}`.split("\0").filter((path) => path !== "");
+    return [...new Set(paths)].toSorted();
+  }
+
+  /** Изменённые файлы приложения. Содержимое читается с диска, а не из запросов модели. */
+  async changedFiles(): Promise<ChangedFiles> {
+    const files: ChangedFiles = {};
+    for (const path of await this.#changedPaths()) {
+      if (!APPLICATION_DIRECTORIES.includes(path.split("/")[0] ?? "")) continue;
+      const target = join(this.root, path);
+      if (lstatSync(target, { throwIfNoEntry: false })?.isFile()) {
+        files[path] = await readFile(target, "utf8");
+      }
+    }
+    return files;
+  }
+
+  /** Изменения вне разрешённых путей. Их мог внести код, запущенный в проверках. */
+  async protectedChanges(): Promise<string[]> {
+    return (await this.#changedPaths()).filter(
+      (path) =>
+        !isWritable(path, this.baseTests) ||
+        !lstatSync(join(this.root, path), { throwIfNoEntry: false })?.isFile(),
+    );
+  }
+
+  /** Изменения в формате `git diff`, новые файлы входят целиком. */
+  async patch(): Promise<string> {
+    const paths = Object.keys(await this.changedFiles());
+    if (paths.length === 0) return "";
+    await git(this.root, "add", "--intent-to-add", "--", ...paths);
+    const options = ["--no-ext-diff", "--no-textconv", "--no-renames"];
+    return gitOutput(this.root, "diff", ...options, this.baseSha, "--", ...paths);
+  }
+
+  /** Возвращает src и public к исходной версии на время действия, затем восстанавливает. */
+  async withBaseSources<T>(action: () => Promise<T>): Promise<T> {
+    const candidate = Object.entries(await this.changedFiles()).filter(
+      ([path]) => !path.startsWith("tests/"),
+    );
+    const base = new Set(
+      (await git(this.root, "ls-tree", "-r", "--name-only", "-z", this.baseSha)).split("\0"),
+    );
+    for (const [path] of candidate) {
+      if (base.has(path)) await git(this.root, "checkout", "--quiet", this.baseSha, "--", path);
+      else await rm(join(this.root, path));
+    }
+    try {
+      return await action();
+    } finally {
+      for (const [path, content] of candidate) {
+        await mkdir(dirname(join(this.root, path)), { recursive: true });
+        await writeFile(join(this.root, path), content);
+      }
+    }
+  }
+
+  async remove(): Promise<void> {
+    await rm(this.#directory, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
 
 /** Git получает только PATH: ключи модели, токен и личные настройки ему не видны. */
-async function git(cwd: string, ...args: string[]): Promise<string> {
-  const { stdout } = await run("git", args, {
+async function gitOutput(cwd: string, ...args: string[]): Promise<string> {
+  // Код приложения мог изменить .git/config, поэтому запускаемые Git программы отключены.
+  const safe = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+  const { stdout } = await run("git", [...safe, ...args], {
     cwd,
     timeout: 120_000,
+    maxBuffer: 64 * 1024 * 1024,
     env: {
       PATH: process.env.PATH,
       GIT_CONFIG_GLOBAL: "/dev/null",
@@ -36,8 +126,10 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
       GIT_ALLOW_PROTOCOL: "file:https",
     },
   });
-  return stdout.trim();
+  return stdout;
 }
+
+const git = async (cwd: string, ...args: string[]) => (await gitOutput(cwd, ...args)).trim();
 
 function assertFilePath(path: string): void {
   const parts = path.split("/");
@@ -98,9 +190,11 @@ export async function createWorkspace(
   workRoot: string,
 ): Promise<Workspace> {
   await mkdir(workRoot, { recursive: true });
-  const root = await mkdtemp(join(workRoot, "app-"));
-  const remove = () => rm(root, { recursive: true, force: true });
+  const directory = await realpath(await mkdtemp(join(workRoot, "run-")));
+  const root = join(directory, "app");
   try {
+    await mkdir(root);
+    await mkdir(join(directory, "home"));
     if ("files" in repository) {
       if (repository.ref !== undefined && repository.ref !== event.release) {
         throw new CodeError("SOURCE_REF_MISMATCH", "ref не совпал с release события");
@@ -113,9 +207,11 @@ export async function createWorkspace(
     if ("url" in repository && baseSha !== event.release) {
       throw new CodeError("SOURCE_REF_MISMATCH", "SHA копии не совпал с release события");
     }
-    return { root, baseSha, remove };
+    await appendFile(join(root, ".git/info/exclude"), "\nnode_modules/\nvar/\n");
+    const tests = await git(root, "ls-tree", "-r", "--name-only", "-z", baseSha, "--", "tests");
+    return new Workspace(directory, baseSha, tests.split("\0").filter(Boolean));
   } catch (error) {
-    await remove();
+    await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }

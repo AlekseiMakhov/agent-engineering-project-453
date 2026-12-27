@@ -8,10 +8,18 @@ import {
   type SdkEvent,
 } from "./domain.ts";
 import { assertTarget, githubSchema, publishIssue, type Issue } from "./github.ts";
-import { investigate, type Stage } from "./investigate.ts";
+import { Application, type Checks, type Regression } from "./application.ts";
+import { investigate } from "./investigate.ts";
 import { createModel, modelSchema } from "./model.ts";
-import { createWorkspace, repositoryName, repositorySchema } from "./repository.ts";
+import { confirmRegression, repair } from "./repair.ts";
+import {
+  createWorkspace,
+  repositoryName,
+  repositorySchema,
+  type ChangedFiles,
+} from "./repository.ts";
 import type { Secrets } from "./secrets.ts";
+import type { Stage } from "./stage.ts";
 import { StateFile } from "./state.ts";
 import { Toolbox } from "./tools.ts";
 
@@ -35,7 +43,12 @@ export type RunResult = {
   detail?: string;
   baseSha?: string;
   event: SdkEvent;
+  baselineChecks?: Checks;
   investigation?: Stage;
+  repair?: Stage;
+  regression?: Regression;
+  changedFiles?: ChangedFiles;
+  patch?: string;
   publication?: Issue;
   durationMs: number;
   configHash: string;
@@ -64,7 +77,7 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
   };
 
   const execute = async (): Promise<string> => {
-    if (input.phase !== "investigate") throw new CodeError("PHASE_NOT_IMPLEMENTED", input.phase);
+    if (input.phase === "ci") throw new CodeError("PHASE_NOT_IMPLEMENTED", input.phase);
     const publishing = github !== undefined && !input.dryRun;
     // Запрещённый адрес и нехватка токена выясняются до расхода на модель.
     if (publishing) assertTarget(github, env.secrets.githubToken);
@@ -83,35 +96,60 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
       const { baseSha } = workspace;
       result.baseSha = baseSha;
       await state?.save("INVESTIGATING", baseSha);
-      const toolbox = new Toolbox({
-        root: workspace.root,
-        event,
-        outputBytes: config.outputBytes,
-      });
-      const stage = await investigate({ event, incidentKey, toolbox, session, config });
+      const { root, baseTests } = workspace;
+      const { outputBytes } = config;
+      const application = new Application(workspace);
+      if (input.phase === "repair") {
+        // На неисправной исходной версии падение нового теста ничего бы не доказало.
+        await application.install();
+        result.baselineChecks = await application.runChecks();
+        if (!result.baselineChecks.passed) return "BASE_CHECKS_FAILED";
+      }
+
+      const common = { event, incidentKey, session, config };
+      const reading = new Toolbox({ root, event, outputBytes });
+      const stage = await investigate({ ...common, toolbox: reading });
       result.investigation = stage;
       result.toolsHash = stage.toolsHash;
       if (stage.stop !== "COMPLETE") {
         if (stage.detail) result.detail = stage.detail;
         return stage.stop;
       }
-      if (input.dryRun) return "DRY_RUN";
       // Вопросы попадают в issue для человека, а итог явно говорит, что причина не найдена.
       const needsContext = stage.report?.decision === "needs_context";
       await state?.save("INVESTIGATED", baseSha);
-      if (!publishing) {
-        return needsContext ? "NEEDS_CONTEXT" : "INVESTIGATED";
+      if (publishing) {
+        result.publication = await publishIssue({
+          report: stage.report,
+          evidence: stage.evidence,
+          incidentKey,
+          github,
+          token: env.secrets.githubToken,
+          knownNumber: state?.publication?.issueNumber,
+        });
+        await state?.save("ISSUE_OPENED", baseSha, result.publication);
       }
-      result.publication = await publishIssue({
-        report: stage.report,
-        evidence: stage.evidence,
-        incidentKey,
-        github,
-        token: env.secrets.githubToken,
-        knownNumber: state?.publication?.issueNumber,
-      });
-      await state?.save("ISSUE_OPENED", baseSha, result.publication);
-      return needsContext ? "NEEDS_CONTEXT" : "ISSUE_OPENED";
+      if (input.phase === "investigate" && input.dryRun) return "DRY_RUN";
+      if (needsContext) return "NEEDS_CONTEXT";
+      if (input.phase === "investigate") return publishing ? "ISSUE_OPENED" : "INVESTIGATED";
+
+      await state?.save("REPAIRING", baseSha);
+      const writing = new Toolbox({ root, event, outputBytes, repair: { application, baseTests } });
+      result.repair = await repair({ ...common, toolbox: writing }, stage);
+      result.toolsHash = result.repair.toolsHash;
+      result.changedFiles = await workspace.changedFiles();
+      result.patch = await workspace.patch();
+      if (result.repair.stop !== "COMPLETE") {
+        if (result.repair.detail) result.detail = result.repair.detail;
+        return result.repair.stop;
+      }
+      const confirmed = await confirmRegression(workspace, application);
+      result.changedFiles = confirmed.changedFiles;
+      result.patch = await workspace.patch();
+      result.regression = confirmed.regression;
+      if (!confirmed.regression.failedOnBase) return "REGRESSION_NOT_REPRODUCED";
+      await state?.save("REGRESSION_CONFIRMED", baseSha);
+      return input.dryRun ? "DRY_RUN" : "REGRESSION_CONFIRMED";
     } finally {
       await workspace.remove();
     }

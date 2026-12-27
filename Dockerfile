@@ -1,6 +1,13 @@
 FROM node:26-alpine
 # Git и pnpm нужны рабочей копии приложения, make вызывает автопроверка.
 RUN apk add --no-cache git make && npm install --global pnpm@12.11.2
+# Зависимости приложения ставятся в рабочих копиях без сети, поэтому лежат в образе.
+# template это lock-файл шаблона incident-lab, current это версия из репозитория автора.
+ENV APP_PNPM_STORE=/opt/incident-pnpm-store
+COPY docker/app-deps /tmp/app-deps
+RUN for app in /tmp/app-deps/*; do \
+      (cd "$app" && pnpm install --frozen-lockfile --ignore-scripts --store-dir "$APP_PNPM_STORE") || exit 1; \
+    done && rm -rf /tmp/app-deps
 WORKDIR /app
 COPY package.json package-lock.json Makefile ./
 RUN make setup

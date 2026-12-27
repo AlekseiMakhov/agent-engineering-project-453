@@ -1,7 +1,16 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
-import { sha256, type Evidence, type SdkEvent } from "./domain.ts";
+import { APPLICATION_DIRECTORIES, isReadable, isWritable, READABLE_FILES } from "./access.ts";
+import type { Application } from "./application.ts";
+import { CodeError, sha256, type Evidence, type SdkEvent } from "./domain.ts";
 
 export type ToolResult =
   | { ok: true; data: unknown; evidence?: Evidence[] }
@@ -9,10 +18,7 @@ export type ToolResult =
 
 const MAX_LINES = 80;
 const MAX_FILE_BYTES = 128_000;
-const READABLE_DIRECTORIES = ["src", "public", "tests"];
-const READABLE_FILES = ["README.md", "Makefile", "package.json", "tsconfig.json"];
-
-type ToolDefinition = {
+export type ToolDefinition = {
   name: string;
   description: string;
   parameters: {
@@ -24,7 +30,7 @@ type ToolDefinition = {
 };
 
 /** Описания инструментов, которые видит модель. От них считается `toolsHash`. */
-export const toolDefinitions: ToolDefinition[] = [
+export const investigationTools: ToolDefinition[] = [
   {
     name: "read_event",
     description: "Возвращает событие ошибки, выбранное для расследования, и его свидетельство.",
@@ -48,7 +54,7 @@ export const toolDefinitions: ToolDefinition[] = [
   {
     name: "read_file",
     description:
-      `Читает строки файла приложения и возвращает свидетельство. Доступны каталоги ${READABLE_DIRECTORIES.join(", ")} ` +
+      `Читает строки файла приложения и возвращает свидетельство. Доступны каталоги ${APPLICATION_DIRECTORIES.join(", ")} ` +
       `и файлы ${READABLE_FILES.join(", ")}. Путь указывается от корня приложения, например src/server.ts. ` +
       `Границы from и to входят в диапазон, не больше ${MAX_LINES} строк за вызов. При null читаются строки 1-${MAX_LINES}.`,
     parameters: {
@@ -64,6 +70,31 @@ export const toolDefinitions: ToolDefinition[] = [
   },
 ];
 
+/** При исправлении к чтению добавляются запись и проверки. */
+export const repairTools: ToolDefinition[] = [
+  ...investigationTools,
+  {
+    name: "write_file",
+    description:
+      `Записывает файл целиком в каталог ${APPLICATION_DIRECTORIES.join(", ")}. Каталоги создаются сами. ` +
+      `Нельзя менять src/telemetry.ts и тесты, которые уже есть в приложении. Новые тесты создаются в tests/.`,
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, content: { type: "string" } },
+      required: ["path", "content"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_checks",
+    description:
+      "Форматирует изменённые файлы, запускает все тесты приложения, а если они прошли, проверку типов и линтер. " +
+      "Возвращает passed и вывод до первой неудачи.",
+    parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+  },
+];
+
+const writeFileArguments = z.object({ path: z.string(), content: z.string() });
 const readFileArguments = z.object({
   path: z.string(),
   from: z.int().min(1).nullish(),
@@ -72,43 +103,77 @@ const readFileArguments = z.object({
 
 const failure = (error: string): ToolResult => ({ ok: false, error });
 
-function isReadable(path: string): boolean {
-  if (READABLE_FILES.includes(path)) return true;
-  if (path.includes("\\") || path.includes("\0")) return false;
-  const [directory, ...rest] = path.split("/");
-  return (
-    READABLE_DIRECTORIES.includes(directory ?? "") &&
-    rest.length > 0 &&
-    // Отсекает пустые сегменты, «.», «..», .git и .env.
-    rest.every((part) => part !== "" && !part.startsWith(".") && part !== "node_modules")
-  );
-}
+type Options = {
+  root: string;
+  event: SdkEvent;
+  outputBytes: number;
+  /** Без этого раздела доступно только чтение. */
+  repair?: { application: Application; baseTests: ReadonlySet<string> };
+};
 
-/** Инструменты одного этапа: читают только выбранное событие и рабочую копию приложения. */
+/** Инструменты одного этапа: работают только с выбранным событием и рабочей копией. */
 export class Toolbox {
   readonly #root: string;
   readonly #event: SdkEvent;
   readonly #outputBytes: number;
+  readonly #repair: Options["repair"];
+  readonly definitions: ToolDefinition[];
 
-  constructor(options: { root: string; event: SdkEvent; outputBytes: number }) {
+  constructor(options: Options) {
     this.#root = realpathSync(options.root);
     this.#event = options.event;
     this.#outputBytes = options.outputBytes;
+    this.#repair = options.repair;
+    this.definitions = options.repair ? repairTools : investigationTools;
   }
 
-  call(name: string, args: unknown): ToolResult {
-    const result = this.#dispatch(name, args);
+  async call(name: string, args: unknown, signal?: AbortSignal): Promise<ToolResult> {
+    const result = await this.#dispatch(name, args, signal);
     if (Buffer.byteLength(JSON.stringify(result)) > this.#outputBytes) {
       return { ok: false, error: "OUTPUT_LIMIT: request a narrower range", truncated: true };
     }
     return result;
   }
 
-  #dispatch(name: string, args: unknown): ToolResult {
+  async #dispatch(name: string, args: unknown, signal?: AbortSignal): Promise<ToolResult> {
     if (name === "read_event") return this.#readEvent();
     if (name === "list_files") return this.#listFiles();
     if (name === "read_file") return this.#readFile(args);
+    if (this.#repair && name === "write_file") return this.#writeFile(args, this.#repair.baseTests);
+    if (this.#repair && name === "run_checks") {
+      return this.#runChecks(this.#repair.application, signal);
+    }
     return failure("TOOL_DENIED");
+  }
+
+  #writeFile(args: unknown, baseTests: ReadonlySet<string>): ToolResult {
+    const parsed = writeFileArguments.safeParse(args);
+    if (!parsed.success) return failure("INVALID_ARGUMENTS");
+    const { path, content } = parsed.data;
+    if (!isWritable(path, baseTests)) return failure("PATH_DENIED");
+    if (Buffer.byteLength(content) > MAX_FILE_BYTES) return failure("FILE_LIMIT");
+
+    // Каждый существующий отрезок пути должен быть обычным каталогом, а не ссылкой наружу.
+    const parts = path.split("/");
+    for (let depth = 1; depth <= parts.length; depth += 1) {
+      const target = join(this.#root, ...parts.slice(0, depth));
+      const info = lstatSync(target, { throwIfNoEntry: false });
+      const expected = depth === parts.length ? info?.isFile() : info?.isDirectory();
+      if (info && !expected) return failure("PATH_DENIED");
+    }
+    const target = join(this.#root, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+    return { ok: true, data: { written: path } };
+  }
+
+  async #runChecks(application: Application, signal?: AbortSignal): Promise<ToolResult> {
+    try {
+      return { ok: true, data: await application.runChecks(signal) };
+    } catch (error) {
+      if (error instanceof CodeError) return failure(error.code);
+      throw error;
+    }
   }
 
   #readEvent(): ToolResult {
@@ -135,7 +200,7 @@ export class Toolbox {
         else if (entry.isFile()) paths.push(path);
       }
     };
-    for (const directory of READABLE_DIRECTORIES) visit(directory);
+    for (const directory of APPLICATION_DIRECTORIES) visit(directory);
     return { ok: true, data: paths.toSorted() };
   }
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Application } from "./application.ts";
 import {
   CodeError,
   configSchema,
@@ -10,7 +11,7 @@ import { githubSchema, publishIssue } from "./github.ts";
 import { ingest } from "./ingest.ts";
 import { investigate } from "./investigate.ts";
 import { createModel, modelSchema } from "./model.ts";
-import { createWorkspace, repositorySchema } from "./repository.ts";
+import { createWorkspace, repositorySchema, type Workspace } from "./repository.ts";
 import { Toolbox } from "./tools.ts";
 import { runWorkflow, type Environment } from "./workflow.ts";
 
@@ -34,16 +35,14 @@ const publishSchema = z.object({
   github: githubSchema,
 });
 
-async function withToolbox<T>(
+async function withWorkspace<T>(
   input: z.infer<typeof stageSchema>,
   env: Environment,
-  action: (toolbox: Toolbox, baseSha: string) => T | Promise<T>,
+  action: (workspace: Workspace) => Promise<T>,
 ): Promise<T> {
   const workspace = await createWorkspace(input.repository, input.event, env.workRoot);
   try {
-    const { event, config } = input;
-    const toolbox = new Toolbox({ root: workspace.root, event, outputBytes: config.outputBytes });
-    return await action(toolbox, workspace.baseSha);
+    return await action(workspace);
   } finally {
     await workspace.remove();
   }
@@ -64,12 +63,21 @@ const operations = new Map<unknown, Operation>([
     "tools",
     async (body, env) => {
       const input = toolsSchema.parse(body);
-      return withToolbox(input, env, (toolbox, baseSha) => ({
-        results: input.calls.map((call) => toolbox.call(call.name, call.arguments)),
-        // Инструменты этого этапа только читают, поэтому изменений нет.
-        changedFiles: {},
-        baseSha,
-      }));
+      const { event, config } = input;
+      return withWorkspace(input, env, async (workspace) => {
+        const { root, baseSha, baseTests } = workspace;
+        const application = new Application(workspace);
+        const { outputBytes } = config;
+        const toolbox = new Toolbox({
+          root,
+          event,
+          outputBytes,
+          repair: { application, baseTests },
+        });
+        const results = [];
+        for (const call of input.calls) results.push(await toolbox.call(call.name, call.arguments));
+        return { results, changedFiles: await workspace.changedFiles(), baseSha };
+      });
     },
   ],
   [
@@ -78,16 +86,12 @@ const operations = new Map<unknown, Operation>([
       const input = investigateSchema.parse(body);
       const { event, config } = input;
       const session = await createModel(input.model, env.secrets);
-      return withToolbox(input, env, async (toolbox) => ({
-        mode: session.mode,
-        ...(await investigate({
-          event,
-          config,
-          toolbox,
-          session,
-          incidentKey: keyOf(event),
-        })),
-      }));
+      return withWorkspace(input, env, async ({ root }) => {
+        const toolbox = new Toolbox({ root, event, outputBytes: config.outputBytes });
+        const incidentKey = keyOf(event);
+        const stage = await investigate({ event, config, toolbox, session, incidentKey });
+        return { mode: session.mode, ...stage };
+      });
     },
   ],
   [

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { check } from "../src/check.ts";
 import { configSchema, incidentKey } from "../src/domain.ts";
-import { investigate, type Stage } from "../src/investigate.ts";
+import { investigate } from "../src/investigate.ts";
+import type { Stage } from "../src/stage.ts";
 import type { ModelSession } from "../src/model.ts";
 import { Toolbox } from "../src/tools.ts";
 import {
