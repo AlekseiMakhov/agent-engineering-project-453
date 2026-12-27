@@ -23,6 +23,8 @@ export function repositoryName(repository: Repository): string {
 }
 
 export type ChangedFiles = Record<string, string>;
+/** Файл коммита в виде, который принимает Git Database API. */
+export type TreeEntry = { path: string; mode: string; content: string };
 
 /** Отдельная копия приложения. Действующий стенд и клон пользователя она не затрагивает. */
 export class Workspace {
@@ -93,6 +95,20 @@ export class Workspace {
       git(this.root, "rev-parse", "HEAD^{tree}"),
     ]);
     return { commitSha, treeSha };
+  }
+
+  /** Содержимое изменённых файлов из последнего коммита, а не с диска. */
+  async committedEntries(): Promise<TreeEntry[]> {
+    const paths = Object.keys(await this.changedFiles());
+    const listing = await git(this.root, "ls-tree", "-r", "-z", "HEAD", "--", ...paths);
+    const entries = listing.split("\0").filter((line) => line !== "");
+    return Promise.all(
+      entries.map(async (line) => {
+        const [info = "", path = ""] = line.split("\t");
+        const [mode = "", , sha = ""] = info.split(" ");
+        return { path, mode, content: await gitOutput(this.root, "cat-file", "blob", sha) };
+      }),
+    );
   }
 
   /** Возвращает src и public к исходной версии на время действия, затем восстанавливает. */

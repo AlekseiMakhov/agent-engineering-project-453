@@ -7,22 +7,26 @@ import {
   sha256,
   type SdkEvent,
 } from "./domain.ts";
-import { assertTarget, githubSchema, publishIssue, type Issue } from "./github.ts";
+import { waitForCi } from "./ci.ts";
+import { assertTarget, githubSchema } from "./github.ts";
 import { Application, type Checks } from "./application.ts";
 import { investigate } from "./investigate.ts";
+import { publishIssue } from "./issue.ts";
 import { createModel, modelSchema } from "./model.ts";
+import { commitMessage, publishPullRequest } from "./pull-request.ts";
 import { repair, validateCandidate, type Candidate } from "./repair.ts";
 import { createWorkspace, repositoryName, repositorySchema } from "./repository.ts";
 import type { Secrets } from "./secrets.ts";
 import type { Stage } from "./stage.ts";
-import { StateFile } from "./state.ts";
+import { StateFile, type State } from "./state.ts";
 import { Toolbox } from "./tools.ts";
 import { assertRoute, type Verification } from "./verify.ts";
 
 export const inputSchema = z.object({
   repository: repositorySchema,
   event: eventSchema,
-  model: modelSchema,
+  /** Для phase=ci модель не нужна. */
+  model: modelSchema.optional(),
   config: configSchema.prefault({}),
   github: githubSchema.optional(),
   phase: z.enum(["investigate", "repair", "ci"]).default("repair"),
@@ -30,6 +34,8 @@ export const inputSchema = z.object({
   dryRun: z.boolean().default(false),
 });
 export type WorkflowInput = z.input<typeof inputSchema>;
+
+type Publication = NonNullable<State["publication"]>;
 
 export type RunResult = Candidate & {
   mode: "mock" | "live";
@@ -44,7 +50,9 @@ export type RunResult = Candidate & {
   investigation?: Stage;
   repair?: Stage;
   patch?: string;
-  publication?: Issue;
+  /** SHA опубликованного коммита. Его дерево совпадает с проверенным локально. */
+  commitSha?: string;
+  publication?: Publication;
   durationMs: number;
   configHash: string;
   inputHash: string;
@@ -59,10 +67,10 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
   const input = inputSchema.parse(value);
   const { event, github, config } = input;
   const incidentKey = keyOf(event);
-  const session = await createModel(input.model, env.secrets);
+  const live = input.model !== undefined && input.model.provider !== "scripted";
   const result: RunResult = {
-    mode: session.mode,
-    model: session.id,
+    mode: live ? "live" : "mock",
+    model: input.model?.id ?? input.model?.provider ?? "",
     incidentKey,
     stop: "",
     event,
@@ -72,7 +80,6 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
   };
 
   const execute = async (): Promise<string> => {
-    if (input.phase === "ci") throw new CodeError("PHASE_NOT_IMPLEMENTED", input.phase);
     const publishing = github !== undefined && !input.dryRun;
     // Запрещённый адрес и нехватка токена выясняются до расхода на модель.
     if (publishing) assertTarget(github, env.secrets.githubToken);
@@ -87,6 +94,26 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
             release: event.release ?? "",
           })
         : undefined;
+
+    // Результат CI сохраняется отдельно от локальных проверок: они уже закончены.
+    const recordCi = async (commitSha: string, publication: Publication, baseSha: string) => {
+      const { detail, ...ci } = await waitForCi(github!, commitSha, env.secrets.githubToken);
+      result.publication = { ...publication, ...ci };
+      if (detail) result.detail = detail;
+      await state?.save("PR_OPENED", baseSha, result.publication);
+      return { success: "PR_OPENED", failure: "CI_FAILED", pending: "CI_PENDING" }[ci.ciStatus];
+    };
+    if (input.phase === "ci") {
+      const { publication, baseSha } = state ?? {};
+      if (!publishing || !baseSha || !publication?.commitSha) {
+        throw new CodeError("STATE_PR_REQUIRED", input.statePath);
+      }
+      const { commitSha, treeSha } = publication;
+      Object.assign(result, { baseSha, commitSha, treeSha });
+      return recordCi(commitSha, publication, baseSha);
+    }
+    if (!input.model) throw new CodeError("MODEL_REQUIRED");
+    const session = await createModel(input.model, env.secrets);
 
     const workspace = await createWorkspace(input.repository, event, env.workRoot);
     try {
@@ -151,12 +178,41 @@ export async function runWorkflow(value: unknown, env: Environment): Promise<Run
         if (result.repair.detail) result.detail = result.repair.detail;
         return result.repair.stop;
       }
-      const title = `fix: ${stage.report?.title ?? incidentKey}`;
-      const refusal = await validateCandidate(workspace, application, result, { route, title });
+      const repairReport = result.repair.report!;
+      const message = commitMessage({ event, incidentKey, baseSha, repair: repairReport });
+      const refusal = await validateCandidate(workspace, application, result, { route, message });
       result.patch = await workspace.patch();
       if (refusal) return refusal;
       await state?.save("VERIFIED_LOCAL", baseSha);
-      return input.dryRun ? "DRY_RUN" : "VERIFIED_LOCAL";
+      if (input.dryRun) return "DRY_RUN";
+      if (!publishing) return "VERIFIED_LOCAL";
+
+      const issue = result.publication!;
+      const pull = await publishPullRequest({
+        change: {
+          incidentKey,
+          event,
+          baseSha,
+          model: result.model,
+          localCommitSha: result.localCommitSha!,
+          treeSha: result.treeSha!,
+          entries: await workspace.committedEntries(),
+          investigation: stage.report!,
+          repair: repairReport,
+          baseline: result.baseline!,
+          regression: result.regression!,
+          verification: result.verification!,
+        },
+        issueNumber: issue.issueNumber,
+        github,
+        token: env.secrets.githubToken,
+      });
+      // Ссылки сохраняются до ожидания CI, чтобы прерванный запуск их не потерял.
+      const publication = { ...issue, ...pull, ciStatus: "pending" as const };
+      result.publication = publication;
+      result.commitSha = pull.commitSha;
+      await state?.save("PR_OPENED", baseSha, publication);
+      return await recordCi(pull.commitSha, publication, baseSha);
     } finally {
       await workspace.remove();
     }

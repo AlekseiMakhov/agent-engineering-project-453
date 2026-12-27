@@ -3,7 +3,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
 import { incidentKey } from "../src/domain.ts";
-import { publishIssue } from "../src/github.ts";
+import { githubSchema } from "../src/github.ts";
+import { publishIssue } from "../src/issue.ts";
 import { makeEvent, makeReport } from "./helpers.ts";
 
 type Item = { number: number; html_url: string; body: string; state: string; visibleAt: number };
@@ -48,7 +49,7 @@ async function startLaggingGitHub(t: TestContext, options: { lagMs: number; lost
         { id: "source:a", kind: "source", value: {} },
       ],
       incidentKey: incidentKey(makeEvent()),
-      github: { repository: "student/incident-lab", base: "main", apiBase },
+      github: githubSchema.parse({ repository: "student/incident-lab", apiBase }),
     });
   return { issues, publish };
 }

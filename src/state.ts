@@ -15,6 +15,13 @@ export type Identity = z.infer<typeof identitySchema>;
 const publicationSchema = z.object({
   issueUrl: z.string(),
   issueNumber: z.int(),
+  prUrl: z.string().optional(),
+  prNumber: z.int().optional(),
+  branch: z.string().optional(),
+  commitSha: z.string().optional(),
+  treeSha: z.string().optional(),
+  ciStatus: z.enum(["success", "failure", "pending"]).optional(),
+  ciUrl: z.string().optional(),
 });
 
 const stateSchema = identitySchema.extend({
@@ -25,6 +32,7 @@ const stateSchema = identitySchema.extend({
     "REPAIRING",
     "REGRESSION_CONFIRMED",
     "VERIFIED_LOCAL",
+    "PR_OPENED",
   ]),
   baseSha: z.string(),
   updatedAt: z.string(),
@@ -66,11 +74,13 @@ export class StateFile {
   readonly #path: string;
   readonly #identity: Identity;
   #publication: State["publication"];
+  readonly baseSha: string | undefined;
 
-  private constructor(path: string, identity: Identity, publication: State["publication"]) {
+  private constructor(path: string, identity: Identity, state: State | undefined) {
     this.#path = path;
     this.#identity = identity;
-    this.#publication = publication;
+    this.#publication = state?.publication;
+    this.baseSha = state?.baseSha;
   }
 
   /** Файл другого репозитория, инцидента или версии приложения не используется. */
@@ -81,7 +91,7 @@ export class StateFile {
     if (state && !(["repository", "incidentKey", "release"] as const).every(same)) {
       throw new CodeError("STATE_INPUT_MISMATCH", path);
     }
-    return new StateFile(path, identity, state?.publication);
+    return new StateFile(path, identity, state);
   }
 
   get publication(): State["publication"] {
@@ -92,9 +102,10 @@ export class StateFile {
   async save(
     stage: State["stage"],
     baseSha: string,
-    publication: State["publication"] = this.#publication,
+    changes?: NonNullable<State["publication"]>,
   ): Promise<void> {
-    this.#publication = publication;
+    if (changes) this.#publication = { ...this.#publication, ...changes };
+    const publication = this.#publication;
     const updatedAt = new Date().toISOString();
     const state = { ...this.#identity, stage, baseSha, updatedAt, publication };
     await writeJson(this.#path, stateSchema.parse(state));

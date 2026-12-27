@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
-import { publishIssue } from "../src/github.ts";
+import { githubSchema } from "../src/github.ts";
+import { publishIssue } from "../src/issue.ts";
 import { takeSecrets } from "../src/secrets.ts";
 import { createApp } from "../src/server.ts";
 import { incidentKey } from "../src/domain.ts";
@@ -79,7 +80,7 @@ test("настоящий токен не уходит на подставной 
       { id: "source:a", kind: "source", value: {} },
     ],
     incidentKey: incidentKey(makeEvent()),
-    github: { repository: "student/incident-lab", base: "main", apiBase },
+    github: githubSchema.parse({ repository: "student/incident-lab", apiBase }),
     token: "secret-token",
   });
   assert.deepEqual(seen, [undefined, undefined, undefined]);

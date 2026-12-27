@@ -77,10 +77,13 @@ export function writeFiles(root: string, content: Record<string, string>): void 
 }
 
 /** Настоящий Git-репозиторий приложения с одним коммитом. */
-export function makeRepository(t: TestContext): { path: string; sha: string } {
+export function makeRepository(
+  t: TestContext,
+  content: Record<string, string> = files,
+): { path: string; sha: string } {
   const path = temporaryDirectory(t);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: path, encoding: "utf8" });
-  writeFiles(path, files);
+  writeFiles(path, content);
   git("init", "--quiet", "--initial-branch=main");
   git("add", "--all");
   git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "-m", "Base");
@@ -88,15 +91,15 @@ export function makeRepository(t: TestContext): { path: string; sha: string } {
 }
 
 /** Подставной GitHub курса: хранит issue в памяти и умеет терять ответы. */
-export async function startFakeGitHub(t: TestContext, source: string) {
-  const server = await startGitHub({ source, port: 0 });
+export async function startFakeGitHub(t: TestContext, source: string, options = {}) {
+  const server = await startGitHub({ source, port: 0, ...options });
   t.after(() => server.close());
   const github = {
     repository: "student/incident-lab",
     base: "main",
     apiBase: `http://127.0.0.1:${server.port}`,
   };
-  return { github, state: server.state };
+  return { github, state: server.state, gitDir: server.gitDir };
 }
 
 export function makeEnvironment(t: TestContext, secrets = {}): Environment {

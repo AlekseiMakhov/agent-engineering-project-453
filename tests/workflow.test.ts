@@ -125,7 +125,7 @@ test("нехватка ключей и запрещённый адрес вид�
   assert.equal(token.stop, "GITHUB_TOKEN_REQUIRED");
   assert.equal(token.investigation, undefined);
   const live = await run({ model: { provider: "openai", id: "any" } });
-  assert.deepEqual(live, { error: "MODEL_KEY_REQUIRED", detail: "OPENAI_API_KEY" });
+  assert.deepEqual([live.stop, live.detail], ["MODEL_KEY_REQUIRED", "OPENAI_API_KEY"]);
 });
 
 const evidence: Evidence[] = [

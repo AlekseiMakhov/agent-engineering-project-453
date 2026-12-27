@@ -7,9 +7,10 @@ import {
   evidenceSchema,
   incidentKey as keyOf,
 } from "./domain.ts";
-import { githubSchema, publishIssue } from "./github.ts";
+import { githubSchema } from "./github.ts";
 import { ingest } from "./ingest.ts";
 import { investigate } from "./investigate.ts";
+import { publishIssue } from "./issue.ts";
 import { createModel, modelSchema } from "./model.ts";
 import { createWorkspace, repositorySchema, type Workspace } from "./repository.ts";
 import { Toolbox } from "./tools.ts";

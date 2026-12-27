@@ -14,13 +14,15 @@ const SUCCESS = [
   "INVESTIGATED",
   "ALREADY_FIXED",
   "VERIFIED_LOCAL",
+  "PR_OPENED",
+  "CI_PENDING",
   "DRY_RUN",
   "NEEDS_CONTEXT",
 ];
 const USAGE = `Использование:
   node src/cli.ts --events СОБЫТИЯ.jsonl [--run-id ID] [--release SHA]
       показать инциденты журнала
-  node src/cli.ts --input ВХОД.json [--events СОБЫТИЯ.jsonl --incident КЛЮЧ] [--dry-run] [--output ЖУРНАЛ.json]
+  node src/cli.ts --input ВХОД.json [--events СОБЫТИЯ.jsonl --incident КЛЮЧ] [--phase investigate|repair|ci] [--dry-run] [--output ЖУРНАЛ.json]
       расследовать инцидент, с --events событие и ревизия берутся из журнала`;
 
 const { values } = parseArgs({
@@ -31,6 +33,7 @@ const { values } = parseArgs({
     incident: { type: "string" },
     "run-id": { type: "string" },
     release: { type: "string" },
+    phase: { type: "string" },
     "dry-run": { type: "boolean", default: false },
   },
 });
@@ -78,7 +81,15 @@ function printResult(result: RunResult, output: string): void {
     console.log(`Независимый сценарий: прошло ${passed} из ${verification.checks.length}`);
     for (const failure of verification.failures) console.log(`  ${failure}`);
   }
-  if (result.publication) console.log(`Issue: ${result.publication.issueUrl}`);
+  const { publication } = result;
+  if (publication) console.log(`Issue: ${publication.issueUrl}`);
+  if (publication?.prUrl) {
+    console.log(`PR: ${publication.prUrl}, коммит ${publication.commitSha}`);
+    console.log(`CI: ${publication.ciStatus} ${publication.ciUrl ?? ""}`);
+  }
+  if (result.stop === "CI_PENDING") {
+    console.log("Результат CI можно получить позже тем же запуском с --phase ci.");
+  }
   console.log(`Журнал: ${output}`);
 }
 
@@ -94,6 +105,7 @@ async function investigateIncident(inputPath: string): Promise<void> {
     input.repository = { ...(input.repository as object), ref: latest.release };
   }
   if (values["dry-run"]) input.dryRun = true;
+  if (values.phase) input.phase = values.phase;
   // Своё состояние у каждого инцидента и версии приложения, чтобы запуски не мешали друг другу.
   const event = eventSchema.parse(input.event);
   input.statePath ??= `var/state/${incidentKey(event)}-${(event.release ?? "none").slice(0, 12)}.json`;
